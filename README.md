@@ -4,10 +4,7 @@ Lyftr AI is a React/Vite chat frontend and FastAPI backend. The backend uses Lit
 
 ## Live URLs
 
-No public deployment has been configured or verified. For local Docker runs:
-
-- Frontend: <http://localhost:3000>
-- Backend readiness: <http://localhost:8000/health>
+https://lyftr-ai-chatbot-rho.vercel.app/
 
 ## Run locally: with Docker and without
 
