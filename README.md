@@ -1,176 +1,439 @@
-# Lyftr AI
+# Lyftr AI Chatbot
 
-Lyftr AI is a React/Vite chat frontend and FastAPI backend. The backend uses LiteLLM for model requests, ordered API-key failover and response caching, with SQLite for conversation history.
+## 1. Project Overview
 
-## Live URLs
+Lyftr AI is a full-stack, multi-turn chat application. A React/Vite browser client sends each new user message to a FastAPI backend. The backend loads that session's prior messages from SQLite, asks a model through LiteLLM, returns the answer and per-request metadata, and saves successful exchanges.
 
-https://lyftr-ai-chatbot-rho.vercel.app/
+The repository supports local development with Docker Compose or separate frontend/backend processes. The documented deployment is a Vercel frontend and an AWS EC2 backend exposed temporarily through a Cloudflare Quick Tunnel. The deployment URLs and their verification date are recorded in [Live URLs](#6-live-urls).
 
-## Run locally: with Docker and without
+## 2. Features
 
-### Docker prerequisites
+- Responsive React chat UI with a new session ID on each page load.
+- Sends the latest user message and session ID; the backend builds model context from stored history.
+- Optional system prompt, Enter-to-send, loading state, readable errors, automatic scroll, and input clearing after send.
+- Per-assistant-response source, model, latency, input-token, and output-token metadata.
+- FastAPI validation trims messages before checking the 1–4,000 character limit; session IDs are trimmed and limited to 128 characters.
+- SQLite message history separated by session ID. Successful user/assistant pairs are committed transactionally; failed inference is not saved.
+- LiteLLM local response caching and ordered multi-key provider fallback for HTTP 429, quota/rate-limit errors, and provider 5xx responses.
+- Optional request-level failure simulation through `X-Simulate-Failure`; disabled by default.
+- Docker health checks, persistent named volume, Nginx reverse proxy for local Compose, and Makefile shortcuts.
 
-- Docker Desktop for Windows with the WSL 2 backend, or Docker Engine and the Docker Compose plugin on another operating system.
-- GNU Make for the `make` shortcuts. On Windows, run Make from WSL or another shell that provides GNU Make. If `make` is unavailable, the equivalent `docker compose` commands are shown below.
-- Two valid provider API keys for live AI replies and failover. The app can start without keys, but its health endpoint will report that the backend is not ready and chat requests cannot succeed.
+## 3. Technology Stack
 
-### Install and start Docker Desktop on Windows
+| Area | Technologies |
+| --- | --- |
+| Frontend | React 19, Vite 6, JavaScript, CSS |
+| Backend | Python 3.12 image, FastAPI, Uvicorn, Pydantic 2 |
+| Model gateway | LiteLLM 1.74.9; provider/model and keys are environment-configured (Groq is the deployment example) |
+| Persistence | SQLite; database path defaults to `/data/app.db` in Docker |
+| Containers | Multi-stage Dockerfiles, Docker Compose, Nginx unprivileged image |
+| Frontend hosting plan | Vercel, with `frontend/` as project root |
+| Backend hosting plan | AWS EC2 running the backend Compose service |
+| Temporary HTTPS plan | Cloudflare Quick Tunnel (`trycloudflare.com`); temporary and not a stable production address |
+| Tests | Pytest for backend; Vitest and Testing Library for frontend |
 
-1. Check Docker's current Windows requirements and download instructions at [Install Docker Desktop on Windows](https://docs.docker.com/desktop/setup/install/windows-install/).
-2. Download and run the Docker Desktop installer. The per-user installation and WSL 2 backend are the usual choices for a personal development machine.
-3. Restart Windows if the installer requests it, then launch **Docker Desktop** from the Start menu.
-4. Wait for Docker Desktop to show that the engine is running. In PowerShell, confirm `docker --version` and `docker compose version` both work.
+## 4. Architecture and Request Workflow
 
-Docker Desktop's supported Windows versions and WSL requirements can change, so use the linked Docker guide for current system requirements.
+```mermaid
+flowchart LR
+    Browser[Browser: React and Vite UI]
+    Vercel[Vercel static frontend]
+    Tunnel[Temporary HTTPS URL: Cloudflare Quick Tunnel]
+    CF[Cloudflare edge and tunnel]
+    Proxy[Nginx: local Compose only]
+    API[FastAPI on port 8000]
+    LLM[LiteLLM gateway and local cache]
+    Groq[Configured LLM provider, such as Groq]
+    DB[(SQLite at /data/app.db)]
 
-### Configure keys and start the containers
+    Browser --> Vercel
+    Browser -->|VITE_API_BASE_URL / POST /chat| Tunnel
+    Tunnel --> CF --> API
+    Browser -->|Local Compose: /api/*| Proxy --> API
+    API -->|Read/write session history| DB
+    API --> LLM --> Groq
+    LLM -->|Cache hit| API
+```
 
-From the project root, make a local environment file and edit it:
+In local Docker Compose, the browser calls the same-origin `/api/...` path served by Nginx. Nginx forwards it to the `backend` service on the private Compose network and removes the `/api` prefix. In a Vercel deployment, the browser calls the public HTTPS URL configured in `VITE_API_BASE_URL`; it must never use the Docker-only hostname `backend`.
+
+Request lifecycle:
+
+1. The frontend creates a fresh session ID when the page loads.
+2. It sends `POST /chat` with the session ID, latest message, and optional system prompt. It does not submit the whole conversation.
+3. FastAPI trims and validates the message, then loads prior messages for that session from SQLite.
+4. The backend assembles the system prompt, prior turns, and latest message. LiteLLM checks its response cache and calls the configured provider when needed.
+5. If a key receives a retryable provider failure, LiteLLM integration tries the next configured key. A successful response includes usage, latency, source, key ID, and fallback count.
+6. Only a successful response is stored. The user and assistant messages are written in one SQLite transaction; the assistant record includes metadata.
+7. The browser renders the reply and compact metadata. The next message in that page session uses the newly saved history.
+
+The session ID is used by the backend for SQLite lookup and is not part of the message list sent to LiteLLM. The system prompt and complete conversation context are part of the model request, so they affect cache matching.
+
+## 5. Project Structure
+
+```text
+.
+├── backend/
+│   ├── app/
+│   │   ├── routers/          # /health, /chat, and session history routes
+│   │   ├── services/         # LiteLLM/cache setup and session service
+│   │   ├── config.py         # Environment-backed settings
+│   │   ├── database.py       # SQLite schema and transactions
+│   │   ├── schemas.py        # Request/response validation
+│   │   └── main.py           # FastAPI app and CORS setup
+│   ├── tests/                # Pytest API and LLM service tests
+│   ├── Dockerfile
+│   └── requirements.txt
+├── frontend/
+│   ├── src/                  # React UI, API client, styles, and Vitest tests
+│   ├── .env.example          # Local Vite API URL placeholder
+│   ├── Dockerfile
+│   ├── nginx.conf            # Static hosting and local /api reverse proxy
+│   ├── vercel.json           # Vite build/output and SPA rewrite configuration
+│   ├── package.json
+│   └── vite.config.js
+├── docs/
+│   ├── architecture.md
+│   └── deployment.md
+├── .dockerignore
+├── .env.example              # Compose/backend placeholders; no real keys
+├── .gitignore
+├── docker-compose.yml
+├── Makefile
+└── README.md
+```
+
+Actual `.env` and `.env.local` files, databases, virtual environments, `node_modules`, and build output are local/generated files and are not included in this tree.
+
+## 6. Live URLs
+
+The following deployment URLs were checked on **December 9, 2026**:
+
+- Frontend (Vercel): [https://lyftr-ai-chatbot-rho.vercel.app/](https://lyftr-ai-chatbot-rho.vercel.app/) — HTTP 200.
+- Backend health (Cloudflare Quick Tunnel): [https://geek-addresses-kevin-conservative.trycloudflare.com/health](https://geek-addresses-kevin-conservative.trycloudflare.com/health) — HTTP 200 with a JSON response.
+
+The frontend URL served the deployed page, and the backend health endpoint responded successfully at the time of the check. Quick Tunnel hostnames are temporary and may change when the tunnel restarts; update both this link and Vercel's `VITE_API_BASE_URL` if that happens.
+
+## 7. API Documentation
+
+The backend routes are mounted at the root path. The `/api` prefix is only used by the local frontend/Nginx proxy; it is stripped before forwarding to FastAPI. FastAPI’s interactive `/docs` and OpenAPI endpoints are disabled.
+
+### `GET /health`
+
+Checks SQLite reachability and whether at least one API key is configured. It does not call the provider or validate that the keys are accepted.
+
+Successful response (`200`):
+
+```json
+{
+  "status": "ok",
+  "keys_configured": 2,
+  "cache_enabled": true
+}
+```
+
+Returns `503` with `{"detail":"service not ready"}` if SQLite is unreachable or no keys are configured.
+
+### `POST /chat`
+
+Request body:
+
+```json
+{
+  "session_id": "example-session-001",
+  "message": "Hello!",
+  "system_prompt": "You are a concise assistant."
+}
+```
+
+`system_prompt` is optional. `session_id` must be a non-empty string of at most 128 characters after trimming. `message` is trimmed and must contain 1–4,000 characters.
+
+Successful response (`200`):
+
+```json
+{
+  "session_id": "example-session-001",
+  "reply": "Hello! How can I help?",
+  "metadata": {
+    "resolution_source": "LIVE_INFERENCE",
+    "model": "provider/model-name",
+    "latency_ms": 428,
+    "input_tokens": 18,
+    "output_tokens": 9,
+    "key_id": "key_1",
+    "fallback_attempts": 0
+  }
+}
+```
+
+Metadata fields:
+
+- `resolution_source`: `LIVE_INFERENCE` for a provider call, or `LLM_CACHE` for a LiteLLM cache hit.
+- `model`: model name returned by LiteLLM/provider.
+- `latency_ms`: measured request time in integer milliseconds.
+- `input_tokens`, `output_tokens`: provider usage counts (zero if usage is absent).
+- `key_id`: ordered identifier such as `key_1`, never the API key value; `null` for cache hits.
+- `fallback_attempts`: keys skipped before success; cache hits report zero.
+
+A cache-hit response has the same usage metadata when LiteLLM supplies it, with `resolution_source: "LLM_CACHE"`, `key_id: null`, and `fallback_attempts: 0`. Validation errors return `422`. If every configured provider key is unavailable, the endpoint returns `503` with `{"detail":"all providers unavailable"}`. Failed inference is not added to history.
+
+Optional failure simulation is disabled unless `ENABLE_FAILURE_SIMULATION=true`. When enabled, an API client can send `X-Simulate-Failure: key_1=429` to exercise fallback. Supported simulated statuses are 429, 500, 502, and 503; use `*=503` to simulate all keys failing. Do not enable this in a public deployment.
+
+### `GET /sessions/{session_id}/messages`
+
+Returns messages oldest-first for that session. A successful exchange contributes one user message and one assistant message; assistant messages include metadata.
+
+```json
+{
+  "session_id": "example-session-001",
+  "messages": [
+    { "role": "user", "content": "Hello!" },
+    {
+      "role": "assistant",
+      "content": "Hello! How can I help?",
+      "metadata": {
+        "resolution_source": "LIVE_INFERENCE",
+        "model": "provider/model-name",
+        "latency_ms": 428,
+        "input_tokens": 18,
+        "output_tokens": 9,
+        "key_id": "key_1",
+        "fallback_attempts": 0
+      }
+    }
+  ]
+}
+```
+
+An unknown or empty session returns `404` with `{"detail":"session not found"}`.
+
+Example local request:
+
+```bash
+curl -X POST http://localhost:8000/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"session_id":"example-session-001","message":"Hello!"}'
+```
+
+## 8. Run Locally with Docker
+
+### Prerequisites
+
+- Docker Desktop (Windows/macOS) or Docker Engine with the Docker Compose plugin.
+- Two valid provider API keys are recommended for live responses and key fallback. The backend can start without keys, but `/health` returns 503 and live chat cannot succeed.
+- GNU Make is optional. On Windows, use WSL/another Make environment or the direct Compose commands below.
+
+### Install Docker Desktop on Windows
+
+1. Check the current Windows and WSL requirements in [Docker's Docker Desktop installation guide](https://docs.docker.com/desktop/setup/install/windows-install/).
+2. Download and run the installer, then restart Windows if prompted.
+3. Start Docker Desktop and wait until its engine is running.
+4. In PowerShell, verify `docker --version` and `docker compose version` both work.
+
+Create the local environment file in the project root:
 
 ```powershell
 Copy-Item .env.example .env
 notepad .env
 ```
 
-Replace `your_key_1,your_key_2` in `LLM_API_KEYS` with two valid keys for the configured provider. Keep `.env` local; it is ignored by Git and excluded from Docker build contexts. The `.env.example` file contains placeholders only. Compose reads the root `.env` for variable interpolation and passes only the configured values to the backend container, as described in [Docker's Compose environment-variable guide](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/).
+Set the provider/model and replace the key placeholders in the editor. Keep `.env` private; it is ignored by Git and excluded from Docker build contexts.
 
-Start the project:
+Start both services:
 
 ```sh
 make up
 ```
 
-This runs `docker compose up --build -d`. If GNU Make is unavailable, use that Docker Compose command directly. Compose builds both images and starts the backend and frontend in the background.
-
-Open <http://localhost:3000> for the chat UI. The browser sends requests to same-origin `/api/...`; Nginx forwards them to the backend over the private Compose network. The browser never needs to resolve the Docker-only hostname `backend`. The backend can also be checked directly at <http://localhost:8000/health>.
-
-Useful commands:
+Equivalent command when Make is unavailable:
 
 ```sh
-make logs       # follow both services' logs
-make rebuild    # rebuild images without using the build cache
-make down       # stop/remove containers and the Compose network
+docker compose up --build -d
 ```
 
-`make down` and `make clean` preserve the SQLite volume. Avoid `docker compose down -v` when you want to keep conversation history; `-v` deletes named volumes.
+Open <http://localhost:3000>. For service status and logs:
 
-### Check status and database persistence
-
-Use `docker compose ps` to see both service states. Once the backend has keys configured and has started, its health check should return:
-
-```json
-{"status":"ok","keys_configured":2,"cache_enabled":true}
+```sh
+docker compose ps
+make logs
+# or: docker compose logs -f
 ```
 
-To inspect how many messages are stored without changing the database:
+Stop containers and the Compose network while preserving SQLite data:
+
+```sh
+make down
+# or: docker compose down
+```
+
+The named volume `lyftr_ai_sqlite_data` is mounted at `/data` and stores `/data/app.db`. `make down`, `make clean`, and container rebuilds preserve the volume. Do not use `docker compose down -v` if you want to retain history. `make clean` removes local Compose containers/images but does not delete the named volume.
+
+To inspect the stored message count without modifying the database:
 
 ```sh
 docker compose exec -T backend python -c "import sqlite3; c=sqlite3.connect('file:/data/app.db?mode=ro', uri=True); print(c.execute('SELECT COUNT(*) FROM messages').fetchone()[0])"
 ```
 
-The backend's `DATABASE_URL` defaults to `sqlite:////data/app.db`. Compose mounts the named volume `lyftr_ai_sqlite_data` at `/data`; SQLite therefore writes to that persistent volume rather than the container's writable layer. Removing or rebuilding containers does not remove the volume.
+Removing the named volume permanently deletes conversation history. Keep the volume and back up the database before any intentional reset.
 
-To deliberately reset chat history, stop the project and remove the named volume explicitly:
+To intentionally reset chat history, first make a backup, then run these commands from the project root:
 
 ```sh
 docker compose down
 docker volume rm lyftr_ai_sqlite_data
 ```
 
-This deletes all stored conversations and cannot be undone. The next `make up` creates an empty volume again. For important local history, make a backup before resetting.
+This permanently deletes all stored conversations. Do not run these commands if you want to keep the history; the next `make up` creates a new empty volume.
 
-### Run without Docker
+Other Makefile targets:
 
-Run the backend in one terminal. Python 3.10 or newer is required by the backend dependencies.
+```sh
+make rebuild   # rebuild images without the build cache
+make clean     # remove containers and local Compose images; keep data volume
+```
 
-Windows PowerShell:
+## 9. Run Locally without Docker
+
+Use Python 3.12 (the backend Docker image version) and Node.js/npm. Run the backend and frontend in separate terminals. The backend reads environment variables from its process; it does not automatically load the root `.env` file.
+
+### Backend — Windows PowerShell
 
 ```powershell
 cd backend
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-$env:LLM_API_KEYS = "your_key_1,your_key_2"
+$env:LLM_API_KEYS = "<GROQ_KEY_1>,<GROQ_KEY_2>"
+$env:LLM_PROVIDER = "groq"
+$env:LLM_MODEL = "groq/openai/gpt-oss-120b"
 $env:DATABASE_URL = "sqlite:///./app.db"
 $env:ALLOWED_ORIGINS = "http://localhost:3000"
-python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-macOS/Linux:
+### Backend — macOS/Linux
 
 ```sh
 cd backend
-python3 -m venv .venv
+python3.12 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
-export LLM_API_KEYS="your_key_1,your_key_2"
-export DATABASE_URL="sqlite:///./app.db"
-export ALLOWED_ORIGINS="http://localhost:3000"
-python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+export LLM_API_KEYS='<GROQ_KEY_1>,<GROQ_KEY_2>'
+export LLM_PROVIDER='groq'
+export LLM_MODEL='groq/openai/gpt-oss-120b'
+export DATABASE_URL='sqlite:///./app.db'
+export ALLOWED_ORIGINS='http://localhost:3000'
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-In a second terminal, run the frontend:
+The local SQLite file is created as `backend/app.db` because these commands run from `backend/`. Keep key values in your shell’s private environment; do not commit them.
 
-```sh
+### Frontend
+
+In a second terminal, copy the frontend environment example and install/run Vite:
+
+```powershell
 cd frontend
-```
-
-On Windows, copy the example with `Copy-Item .env.example .env.local`; on macOS/Linux, use `cp .env.example .env.local`. Then run:
-
-```sh
+Copy-Item .env.example .env.local
 npm ci
 npm run dev
 ```
 
-The Vite server listens on port 3000 and reads `VITE_API_BASE_URL=http://localhost:8000` from `frontend/.env.local`. The frontend's Docker build instead sets `VITE_API_BASE_URL=/api`; these are separate development and container configurations.
+On macOS/Linux, replace `Copy-Item` with `cp .env.example .env.local`. The example sets `VITE_API_BASE_URL=http://localhost:8000`. Vite runs on port 3000. If you change the variable, restart Vite.
 
-To run checks without Docker:
+## 10. Environment Variables and Setup
+
+Compose reads the root `.env.example` after you copy it to `.env`. For direct backend development, export/set backend variables in the shell as shown above. Vite reads `frontend/.env.local` for local development. `VITE_` variables are embedded in the browser build, so never put secrets in them.
+
+| Variable | Used by | Default / example | Purpose |
+| --- | --- | --- | --- |
+| `LLM_API_KEYS` | Backend | Empty; comma-separated placeholders in `.env.example` | Ordered provider keys (`key_1`, `key_2`, etc.); keys remain backend-only |
+| `LLM_PROVIDER` | Backend | `openai`; deployment example `groq` | LiteLLM provider prefix when the model string does not already include one |
+| `LLM_MODEL` | Backend | `gpt-4o-mini`; deployment example `groq/openai/gpt-oss-120b` | Model passed to LiteLLM |
+| `LLM_API_BASE` | Backend | Empty | Optional custom provider API base |
+| `DATABASE_URL` | Backend | `sqlite:////data/app.db` in Compose | SQLite location; local example `sqlite:///./app.db` |
+| `ALLOWED_ORIGINS` | Backend | `http://localhost:3000` | Comma-separated exact browser origins for CORS |
+| `ENABLE_FAILURE_SIMULATION` | Backend | `false` | Enables the optional `X-Simulate-Failure` test header when true |
+| `CACHE_ENABLED` | Backend | `true` | Enables/disables LiteLLM caching |
+| `LITELLM_CACHE_TYPE` | Backend | `local` | LiteLLM cache type |
+| `VITE_API_BASE_URL` | Frontend build | `http://localhost:8000` for Vite; `/api` for Compose | Public/browser-reachable API base; Vercel uses the current HTTPS backend URL |
+
+For local Compose with a Groq provider, set `LLM_PROVIDER=groq` and `LLM_MODEL=groq/openai/gpt-oss-120b` in the root `.env`. For Vercel + EC2, set `VITE_API_BASE_URL` in Vercel to the current Quick Tunnel HTTPS URL, and set `ALLOWED_ORIGINS` on EC2 to the exact Vercel Production origin. Quick Tunnel URLs change when recreated.
+
+## 11. Design Decisions
+
+- **Backend-owned history:** The UI sends only the newest message. FastAPI queries SQLite by session ID and creates the full model context, keeping client behavior simple and sessions isolated.
+- **Transactional persistence:** User and assistant rows are saved together only after successful inference. Assistant metadata is JSON in SQLite; failures do not create partial exchanges.
+- **Provider fallback:** Keys are attempted in order. HTTP 429, quota/rate-limit errors, and provider 5xx responses are retryable. Responses/logged metadata use key identifiers, not key values.
+- **LiteLLM cache:** LiteLLM’s built-in cache is configured locally by default. Matching uses the model and complete messages; session IDs are not sent to LiteLLM. A cache hit is reported as `LLM_CACHE`, keeps usage when available, has `key_id: null`, and reports zero fallback attempts.
+- **CORS:** The backend uses the explicit `ALLOWED_ORIGINS` list. Use only the exact local/Vercel origins needed; do not use wildcard CORS for deployment.
+- **Docker routing:** The browser calls Nginx at `/api/...` in local Compose; Nginx forwards to `backend:8000` on the internal network. In the current Compose file, host port 8000 is bound to loopback. In the Quick Tunnel deployment, `cloudflared` on EC2 connects to that loopback port.
+- **SQLite scope:** SQLite and the named volume are simple for a single backend instance. The Docker volume maps to `/data`; on EC2 it resides on the EBS-backed Docker data filesystem. Back up/snapshot before terminating the instance.
+- **Temporary HTTPS:** Quick Tunnel avoids a custom domain, but its generated URL is temporary and public to anyone who knows it. The chat API currently has no authentication or rate limiting, so use this only for a demo.
+
+## 12. Verification and Testing
+
+Run from the indicated directories:
 
 ```sh
-# from frontend/
+# backend/ with the Python virtual environment active
+python -m pytest -q
+
+# frontend/
 npm test
 npm run build
 
-# from backend/ with the virtual environment active
-python -m pytest -q
+# project root: parse Compose configuration without printing interpolated values
+docker compose config --quiet
 ```
+
+`/health` checks database reachability and that at least one key is configured; it does not test provider credentials. A real chat request is needed to verify provider access. The frontend Vitest suite uses a simulated API; it does not make real Groq calls. See the tests in `backend/tests/` and `frontend/src/App.test.jsx`.
+
+For a manual fallback check, set `ENABLE_FAILURE_SIMULATION=true` only in a local `.env`, restart Compose, then send `X-Simulate-Failure: key_1=429` with a chat request. With two working keys, the response should report `key_id: "key_2"` and `fallback_attempts: 1`. A request using `X-Simulate-Failure: *=503` should return `503` and leave that session's history empty. Turn simulation back off after testing.
+
+For a cache check, send the same first message with the same system prompt in two new session IDs. The second response should report `resolution_source: "LLM_CACHE"`, `key_id: null`, and zero fallback attempts; session IDs are not part of the LiteLLM message list.
+
+Useful manual checks after Docker startup:
+
+```sh
+curl -i http://localhost:8000/health
+curl -i http://localhost:3000/api/health
+docker compose ps
+```
+
+## 13. Deployment
+
+The deployment uses Vercel for the React/Vite frontend and AWS EC2 for the FastAPI backend in the existing Docker Compose setup. Vercel's project root is `frontend/`, with `npm ci`, `npm run build`, and `dist` as the install, build, and output settings. EC2 runs only the Compose `backend` service. The named Docker volume stores SQLite at `/data` on the instance's EBS-backed storage.
+
+The backend is exposed over HTTPS through a Cloudflare Quick Tunnel; no custom domain or separate frontend container on EC2 is used. Set Vercel's `VITE_API_BASE_URL` to the current tunnel origin and EC2's `ALLOWED_ORIGINS` to the exact Vercel Production origin. The tunnel hostname is temporary and can change when the tunnel is restarted. The URLs and their December 9, 2026 verification result are in [Live URLs](#6-live-urls). See the [deployment guide](docs/deployment.md) for the setup procedure.
 
 ### Troubleshooting
 
-- **`make` is not recognized:** Install/use GNU Make, or run `docker compose up --build -d` and `docker compose down` directly.
-- **Docker daemon is unavailable:** Start Docker Desktop and wait until its engine is ready, then retry.
-- **Port 3000 or 8000 is already in use:** Stop the other process or change the host-side port mapping in `docker-compose.yml`.
-- **Backend health is 503/unhealthy:** Check that `.env` contains at least two comma-separated keys and review `docker compose logs backend`. The health check verifies database reachability and a loaded key pool; it does not validate provider credentials.
-- **Chat reports that providers are unavailable:** Check provider/model compatibility and the validity/quota of backend keys. Provider keys are configured only in the root `.env`, never in frontend files.
-- **Frontend shows a gateway error:** Check `docker compose ps` and `docker compose logs backend frontend`. Nginx proxies `/api/` to the Compose `backend` service. Do not set the browser API URL to `http://backend:8000`; that name is only resolvable inside Docker.
-- **Local frontend cannot reach the backend:** Confirm `frontend/.env.local` has `VITE_API_BASE_URL=http://localhost:8000`, restart Vite after editing it, and check the backend's `ALLOWED_ORIGINS` value.
-- **History appears empty after recreating containers:** Confirm the Compose volume still exists with `docker volume inspect lyftr_ai_sqlite_data` and that `DATABASE_URL` points to `/data/app.db`.
+- **Backend health returns `503`:** `/health` requires a reachable SQLite database and at least one configured provider API key. Check the backend container status and environment configuration without printing secret values.
+- **The Vercel page loads but chat cannot connect:** Set `VITE_API_BASE_URL` to the current Quick Tunnel HTTPS origin (no `/api` suffix), then redeploy the frontend. Set `ALLOWED_ORIGINS` on EC2 to the exact Vercel Production origin, including `https://` and without a path or trailing slash; recreate the backend after changing its environment.
+- **The Quick Tunnel URL stops working:** Quick Tunnel URLs are temporary. Restarting `cloudflared` can produce a different hostname; update Vercel's `VITE_API_BASE_URL` and redeploy when that happens. The tunnel process must remain running for the backend to be reachable.
+- **Local Compose frontend cannot reach the API:** Use the browser-facing `http://localhost:3000/api/...` path so Nginx can proxy to the backend on the Compose network. The Docker-only hostname `backend` is not a browser URL.
+- **`make` is not recognized:** Install GNU Make or use the direct `docker compose` commands listed above.
+- **Docker daemon is unavailable:** Start Docker Desktop and wait for its engine to become ready, then retry.
+- **A local port is already in use:** Stop the process using port 3000 or 8000, or adjust the host-side port mapping for local use.
+- **Providers are unavailable:** Check the configured provider/model and key validity or quota. Keep real provider keys in the backend environment only.
+- **History appears empty after a container restart:** Confirm the named volume `lyftr_ai_sqlite_data` still exists and `DATABASE_URL` points to `/data/app.db`.
 
-## Design decisions: key fallback, caching, SQLite session storage
+## 14. Setup Used
 
-- **Key fallback:** The backend tries configured keys in order and retries rate limits, quota exhaustion and provider 5xx errors. `ENABLE_FAILURE_SIMULATION=true` enables the request-specific `X-Simulate-Failure` demonstration header.
-- **Caching:** LiteLLM's built-in local cache uses the model and complete prompt messages. Session IDs are not sent to LiteLLM. Docker defaults `LITELLM_CACHE_TYPE=local` and `CACHE_ENABLED=true`.
-- **SQLite:** SQLite is the only database. The named Compose volume is mounted at `/data`; the backend stores assistant metadata as JSON and commits each successful user/assistant exchange transactionally.
-- **Browser routing:** Docker builds the static frontend with `/api` as its API base. Nginx proxies `/api/chat` to `backend:8000/chat` on the Compose network, while the browser only requests its own origin.
-- **Secrets:** The root `.env` is used for local Compose interpolation, excluded from the Docker build context, and ignored by Git. Real API keys do not belong in Dockerfiles, frontend environment variables, or image build arguments.
+The repository’s existing setup notes identify Visual Studio Code and Codex as development tools. Runtime dependencies and commands are documented above; editor choice does not affect the app. The backend Dockerfile uses Python 3.12, the frontend Dockerfile uses Node 22 to build and an unprivileged Nginx image to serve the static site.
 
-## Verification: how to see failover, cache hits and per-message token usage
+## 15. Bonus Features
 
-- **Failover:** Set `ENABLE_FAILURE_SIMULATION=true` in `.env`, restart with `make up`, then send a request with the `X-Simulate-Failure: key_1=429` header using an API client. The successful response reports `key_id: "key_2"` and `fallback_attempts: 1`. `X-Simulate-Failure: *=429` returns HTTP 503 and does not save the failed exchange.
-- **Cache hits:** Send the same first message in two separate new chat sessions with the same system prompt. The second response should show `resolution_source: "LLM_CACHE"`, a null key ID, and zero fallback attempts. Changing the message or system prompt should miss the cache.
-- **Token usage:** Each assistant message displays its own input-token and output-token counts beneath the reply, along with source, model and latency. These values are request-specific, not conversation totals.
-- **Backend tests:** From `backend/`, activate the Python environment and run `python -m pytest -q`.
-- **Frontend checks:** From `frontend/`, run `npm test` and `npm run build`.
+- `data-testid` hooks support frontend interaction tests and UI automation.
+- Failure simulation can exercise the retry path without intentionally exhausting provider quota (disabled by default).
+- Health checks are defined for both Compose services.
+- The backend and frontend use multi-stage images; the backend runs as a non-root user and frontend uses unprivileged Nginx.
+- Makefile shortcuts include `up`, `down`, `logs`, `rebuild`, and `clean`; `clean` preserves the database volume.
 
-## Setup Used: your editor and AI tools
+## 16. Future Improvements
 
-- Editor: Visual Studio Code.
-- AI development assistant: OpenAI Codex.
-- Runtime verification for the Docker phase depends on Docker Desktop or a Docker Engine/Compose installation.
-
-## Bonus features (if any): what you added beyond the requirements and why
-
-- Nginx serves the frontend as an unprivileged user and provides same-origin API proxying, avoiding browser access to internal Docker service names.
-- Backend and frontend health checks help identify startup and readiness problems.
-- `make logs`, `make rebuild` and `make clean` provide convenience commands; `make clean` preserves the SQLite volume.
-- The frontend includes mocked UI tests for message submission, metadata, errors, system prompts and fresh sessions.
+- Add authentication, request rate limits, and abuse monitoring before broad public access.
+- Replace the temporary Quick Tunnel with a stable HTTPS endpoint when a durable deployment URL is required.
+- Add automated SQLite backups and restore testing; consider a server database if the backend needs multiple instances or higher write concurrency.
+- Add automated deployment smoke tests and a process to update this README’s Live URLs only after checking the actual deployed endpoints.
